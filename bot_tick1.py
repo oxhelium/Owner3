@@ -291,7 +291,8 @@ class PerpAutonomousBot:
                 subaccount=self.cfg.subaccount,
                 net=self.cfg.net,
             )
-            self._specs.clear()
+            # Market specifications are static metadata; keep the cache so
+            # price calculations outside the RPC lock never trigger SDK I/O.
             self._tracked.clear()
             self._client_generation += 1
             return True
