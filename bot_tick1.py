@@ -250,9 +250,18 @@ class PerpAutonomousBot:
             print(line, flush=True)
 
     async def _client_call(self, call):
-        """Run one synchronous SDK operation at a time on the shared client."""
+        """Serialize SDK calls and keep the lock until a worker thread really ends."""
         async with self._client_lock:
-            return await asyncio.to_thread(call)
+            worker = asyncio.create_task(asyncio.to_thread(call))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # to_thread cannot stop its OS thread; wait before releasing the
+                # shared WebSocket lock so another market cannot overlap it.
+                try:
+                    await worker
+                finally:
+                    raise
 
     @staticmethod
     def _is_transport_error(exc: Exception) -> bool:
