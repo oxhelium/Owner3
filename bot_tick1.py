@@ -41,20 +41,8 @@ def _now_str() -> str:
 
 
 def _short_err(exc: Exception) -> str:
-    raw = " ".join(str(exc).splitlines()).strip()
-    if not raw:
-        return exc.__class__.__name__
-
-    m = re.search(
-        r"(chain error\s+\S+\s*\([^)]+\))",
-        raw,
-        re.IGNORECASE,
-    )
-    if m:
-        return m.group(1)
-
-    head = raw.split(":", 1)[0].strip()
-    return head[:62].rstrip() + "..." if len(head) > 65 else head
+    raw = " ".join(str(exc).split()).strip() or "no exception message"
+    return f"{type(exc).__name__}: {raw}"[:320]
 
 
 def _load_dotenv_if_present() -> None:
@@ -246,6 +234,10 @@ class PerpAutonomousBot:
         self._stop = asyncio.Event()
         self._ctrl_lock = asyncio.Lock()
         self._io_lock = asyncio.Lock()
+        # ChainClient uses a synchronous WebSocket transport. Serialize every
+        # operation that shares this client across all eight market loops.
+        self._client_lock = asyncio.Lock()
+        self._client_generation = 0
 
     def _next_initial_side(self, sym: str) -> bool:
         sym = sym.upper()
@@ -256,6 +248,44 @@ class PerpAutonomousBot:
     async def _emit(self, line: str) -> None:
         async with self._io_lock:
             print(line, flush=True)
+
+    async def _client_call(self, call):
+        """Run one synchronous SDK operation at a time on the shared client."""
+        async with self._client_lock:
+            return await asyncio.to_thread(call)
+
+    @staticmethod
+    def _is_transport_error(exc: Exception) -> bool:
+        message = f"{type(exc).__name__}: {exc}".lower()
+        return (
+            isinstance(exc, (ConnectionError, TimeoutError, OSError, json.JSONDecodeError))
+            or "websocket" in message
+            or "connection reset" in message
+            or "connection closed" in message
+            or "timed out" in message
+        )
+
+    async def _reset_client(self, expected_generation: int) -> bool:
+        """Recreate a broken SDK transport once; stale loops cannot reset it twice."""
+        async with self._client_lock:
+            if expected_generation != self._client_generation:
+                return False
+            old_client = self.client
+            try:
+                await asyncio.to_thread(old_client.close)
+            except Exception:
+                pass
+            self.client = ChainClient(
+                substrate_ws=self.cfg.substrate_ws,
+                evm_rpc_url=self.cfg.evm_rpc_url,
+                private_key=self.cfg.private_key,
+                subaccount=self.cfg.subaccount,
+                net=self.cfg.net,
+            )
+            self._specs.clear()
+            self._tracked.clear()
+            self._client_generation += 1
+            return True
 
     async def log_open(
         self,
@@ -670,15 +700,16 @@ class PerpAutonomousBot:
         if int(size_raw) <= 0:
             return
 
-        res = await asyncio.to_thread(
-            self.client.perp_market.place_perp_order_limit,
-            market_id=market_id,
-            is_long=is_long,
-            size=int(size_raw),
-            price=int(price_raw),
-            take_profit=None,
-            stop_loss=None,
-            post_only=1,
+        res = await self._client_call(
+            lambda: self.client.perp_market.place_perp_order_limit(
+                market_id=market_id,
+                is_long=is_long,
+                size=int(size_raw),
+                price=int(price_raw),
+                take_profit=None,
+                stop_loss=None,
+                post_only=1,
+            )
         )
 
         oid = self._extract_order_id(res)
@@ -728,17 +759,18 @@ class PerpAutonomousBot:
 
         try:
 
-            res = await asyncio.to_thread(
-                self.client.perp_market.modify_order,
-                market_id=market_id,
-                order_id=int(order_id),
-                is_long=is_long,
-                price=int(new_price_raw),
-                size=int(remaining_size_raw),
-                new_total_quantity=None,
-                take_profit=None,
-                stop_loss=None,
-                post_only=1,
+            res = await self._client_call(
+                lambda: self.client.perp_market.modify_order(
+                    market_id=market_id,
+                    order_id=int(order_id),
+                    is_long=is_long,
+                    price=int(new_price_raw),
+                    size=int(remaining_size_raw),
+                    new_total_quantity=None,
+                    take_profit=None,
+                    stop_loss=None,
+                    post_only=1,
+                )
             )
 
         except Exception as exc:
@@ -781,10 +813,11 @@ class PerpAutonomousBot:
 
         try:
 
-            await asyncio.to_thread(
-                self.client.perp_market.cancel_order,
-                market_id=market_id,
-                order_id=int(order_id),
+            await self._client_call(
+                lambda: self.client.perp_market.cancel_order(
+                    market_id=market_id,
+                    order_id=int(order_id),
+                )
             )
 
         except Exception as exc:
@@ -800,7 +833,11 @@ class PerpAutonomousBot:
 
     async def _symbol_loop(self, sym: str) -> None:
 
+        failure_delay = 0.0
+
         while not self._stop.is_set() and sym in self._enabled:
+
+            generation = self._client_generation
 
             try:
 
@@ -811,9 +848,8 @@ class PerpAutonomousBot:
                     best_ask_raw,
                     active_pos,
                     active_orders,
-                ) = await asyncio.to_thread(
-                    self._read_snapshot,
-                    sym,
+                ) = await self._client_call(
+                    lambda: self._read_snapshot(sym)
                 )
 
                 if active_pos is not None:
@@ -854,9 +890,8 @@ class PerpAutonomousBot:
                             getattr(order, "order_id")
                         )
 
-                        detail = await asyncio.to_thread(
-                            self._fetch_order_detail,
-                            oid,
+                        detail = await self._client_call(
+                            lambda: self._fetch_order_detail(oid)
                         )
 
                         rem_raw = (
@@ -918,9 +953,8 @@ class PerpAutonomousBot:
                             getattr(order, "order_id")
                         )
 
-                        detail = await asyncio.to_thread(
-                            self._fetch_order_detail,
-                            oid,
+                        detail = await self._client_call(
+                            lambda: self._fetch_order_detail(oid)
                         )
 
                         if detail is None:
@@ -1033,8 +1067,24 @@ class PerpAutonomousBot:
                 if not self.cfg.auto_restart_loop:
                     break
 
+                if self._is_transport_error(exc):
+                    failure_delay = min(30.0, max(2.0, failure_delay * 2.0))
+                    try:
+                        reset = await self._reset_client(generation)
+                        if reset:
+                            await self._emit(
+                                f"{_now_str()} | WebSocket | SDK client reset; retry in {failure_delay:.0f}s"
+                            )
+                    except Exception as reset_exc:
+                        await self.log_error("WS-RESET", reset_exc)
+                    await asyncio.sleep(failure_delay)
+                    continue
+
+            else:
+                failure_delay = 0.0
+
             await asyncio.sleep(
-                self.cfg.poll_interval_sec
+                max(1.0, self.cfg.poll_interval_sec)
             )
 
     async def _enable_locked(self, sym: str) -> None:
@@ -1043,9 +1093,8 @@ class PerpAutonomousBot:
 
         self._open_side_map.setdefault(sym, bool(random.getrandbits(1)))
 
-        await asyncio.to_thread(
-            self._get_spec,
-            sym,
+        await self._client_call(
+            lambda: self._get_spec(sym)
         )
 
         self._tasks[sym] = asyncio.create_task(
