@@ -7,8 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 BASE_DIR = Path(__file__).resolve().parent
 LOG_FILE = BASE_DIR / "bot.log"
 CONTROL_FILE = BASE_DIR / "pair-control.json"
-SYMBOLS = ["HYPE","SOL","ETH","SUI"]
-DEFAULT_ENABLED = ["HYPE","SOL","ETH","SUI"]
+SYMBOLS = ["DOGE", "SUI", "HYPE", "SOL", "BTC", "ETH", "ZEC", "GOLD"]
+DEFAULT_ENABLED = SYMBOLS[:]
 
 PAGE = b"""<!doctype html>
 <html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>DeepX</title>
