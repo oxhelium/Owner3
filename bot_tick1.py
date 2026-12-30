@@ -41,8 +41,20 @@ def _now_str() -> str:
 
 
 def _short_err(exc: Exception) -> str:
-    raw = " ".join(str(exc).split()).strip() or "no exception message"
-    return f"{type(exc).__name__}: {raw}"[:320]
+    raw = " ".join(str(exc).split()).strip()
+    if not raw:
+        return type(exc).__name__
+
+    chain = re.search(
+        r"(chain error\\s+\\S+\\s*\\([^)]+\\))",
+        raw,
+        re.IGNORECASE,
+    )
+    if chain:
+        return chain.group(1)[:100]
+
+    message = raw.split(":", 1)[0].strip() or type(exc).__name__
+    return message[:80]
 
 
 def _load_dotenv_if_present() -> None:
@@ -1083,7 +1095,7 @@ class PerpAutonomousBot:
                         reset = await self._reset_client(generation)
                         if reset:
                             await self._emit(
-                                f"{_now_str()} | WebSocket | SDK client reset; retry in {failure_delay:.0f}s"
+                                f"{_now_str()} | WS Reconnect | {failure_delay:.0f}s"
                             )
                     except Exception as reset_exc:
                         await self.log_error("WS-RESET", reset_exc)
